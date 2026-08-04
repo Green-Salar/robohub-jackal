@@ -25,6 +25,13 @@ ros2 topic echo /jackal1/platform/odom --once      # odometry alive
 ros2 topic echo /jackal1/sensors/lidar3d_0/points --once --qos-reliability best_effort | head -5   # Velodyne alive
 ```
 
+If `ros2 topic list` crashes with `xmlrpc.client.Fault ... !rclpy.ok()`,
+only the CLI daemon is broken (robot nodes are fine):
+
+```bash
+ros2 daemon stop && ros2 daemon start
+```
+
 If topics are missing, restart the stack (motors stop briefly):
 
 ```bash
