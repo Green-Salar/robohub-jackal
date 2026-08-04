@@ -448,9 +448,20 @@ class MapWindow:
         x, y = pt
         _, pose = self.cli.snapshot()
         yaw = math.atan2(y - pose[1], x - pose[0]) if pose else 0.0
+        # show the marker first, then ask before sending anything
         self.goal = (x, y)
-        self.cli.nav_status = "sending…"
-        self.cli.send_goal(x, y, yaw)
+        self.cli.nav_status = "confirm goal?"
+        from tkinter import messagebox
+        dist = math.hypot(x - pose[0], y - pose[1]) if pose else None
+        dist_s = f" ({dist:.1f} m away)" if dist is not None else ""
+        if messagebox.askyesno(
+                "Send robot?",
+                f"Drive to ({x:.2f}, {y:.2f}){dist_s}?", parent=self.root):
+            self.cli.nav_status = "sending…"
+            self.cli.send_goal(x, y, yaw)
+        else:
+            self.goal = None
+            self.cli.nav_status = ""
 
     def _cancel(self):
         self.cli.cancel_goal()
