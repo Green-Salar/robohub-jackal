@@ -40,15 +40,16 @@ from jackal_teleop_gui import HOST, USER, PASSWORD, remote_python_cmd
 TAG = "JKL_LIVEBR"
 CAM_TOPIC = "/jackal1/sensors/camera_0/color/compressed"
 INFO_TOPIC = "/jackal1/sensors/camera_0/color/camera_info"
+DEPTH_TOPIC = "/jackal1/sensors/camera_0/aligned_depth_to_color/image"
 OPTICAL_FRAME = "camera_0_color_optical_frame"
 
 REMOTE_BR = r'''
-import base64, json, math, sys, time
+import base64, json, math, sys, time, zlib
 import numpy as np
 import rclpy
 from rclpy.node import Node
 from rclpy.time import Time
-from sensor_msgs.msg import CompressedImage, CameraInfo
+from sensor_msgs.msg import CompressedImage, CameraInfo, Image
 
 rclpy.init(args=["--ros-args", "-r", "/tf:=/jackal1/tf",
                  "-r", "/tf_static:=/jackal1/tf_static"])
@@ -76,8 +77,18 @@ class Bridge(Node):
         self._next = 0.0
         self._buf = Buffer()
         self._tf = TransformListener(self._buf, self)
+        self._dnext = 0.0
         self.create_subscription(CameraInfo, "%(info_topic)s", self._on_info, 10)
         self.create_subscription(CompressedImage, "%(cam_topic)s", self._on_img, 5)
+        self.create_subscription(Image, "%(depth_topic)s", self._on_depth, 5)
+
+    def _on_depth(self, m):
+        now = time.monotonic()
+        if now < self._dnext or m.encoding != "16UC1":
+            return
+        self._dnext = now + PERIOD
+        say("D %%d %%d " %% (m.width, m.height) +
+            base64.b64encode(zlib.compress(bytes(m.data), 3)).decode())
 
     def _on_info(self, m):
         if self.info is None:
@@ -142,12 +153,17 @@ def main() -> int:
     ap.add_argument("--fps", type=float, default=3.0)
     args = ap.parse_args()
 
+    import zlib
+    import numpy as np
+
     os.makedirs(args.recon_dir, exist_ok=True)
     rgb_path = os.path.join(args.recon_dir, "live_rgb.jpg")
     pose_path = os.path.join(args.recon_dir, "head_pose.json")
+    depth_path = os.path.join(args.recon_dir, "live_depth.npz")
 
     script = REMOTE_BR % {"fps": args.fps, "cam_topic": CAM_TOPIC,
                           "info_topic": INFO_TOPIC,
+                          "depth_topic": DEPTH_TOPIC,
                           "optical_frame": OPTICAL_FRAME}
 
     c = paramiko.SSHClient()
@@ -188,6 +204,18 @@ def main() -> int:
                         with open(tmp, "wb") as f:
                             f.write(line[2:])
                         os.replace(tmp, pose_path)
+                    elif line.startswith(b"D "):
+                        try:
+                            _, w, h, b64 = line.split(b" ", 3)
+                            raw = zlib.decompress(base64.b64decode(b64))
+                            depth = np.frombuffer(raw, np.uint16).reshape(
+                                int(h), int(w)).astype(np.float32) / 1000.0
+                        except Exception:
+                            continue
+                        tmp = depth_path + ".tmp"
+                        with open(tmp, "wb") as f:
+                            np.savez_compressed(f, depth=depth)
+                        os.replace(tmp, depth_path)
                     elif line.startswith(b"I "):
                         print("\n" + line[2:].decode(errors="replace"))
             elif ch.exit_status_ready():

@@ -178,6 +178,45 @@ Return the robot to stock (run on robot — removes everything we ever added):
 rm -rf ~/salar
 ```
 
+## Habitat dashboard live bridge (YOLO / Gemini on real robot)
+
+```bash
+python3 "/home/sol/Robohub Jackal/jackal/jackal_live_bridge.py"    # laptop
+conda activate habitat && python3 ~/habitat-sim-main/examples/recon_dashboard.py
+```
+
+Writes `live_rgb.jpg` + `head_pose.json` + `live_depth.npz` into
+`~/habitat-sim-main/output/recon/` at ~3 fps.
+
+**Depth note:** the RealSense ships with depth disabled. We enabled it in
+`/etc/clearpath/sensors/config/camera_0.yaml` (enable_depth, align_depth,
+enable_sync → True) — the ONLY thing we changed outside `~/salar`.
+Original backed up at `~/salar/backups/camera_0.yaml.orig`; the file is
+regenerated from robot.yaml at boot, so a reboot auto-reverts it. Manual
+revert:
+
+```bash
+cp ~/salar/backups/camera_0.yaml.orig /etc/clearpath/sensors/config/camera_0.yaml && sudo systemctl restart clearpath-sensors.service
+```
+
+Re-enable after a reboot:
+
+```bash
+sed -i -e "s/enable_depth: False/enable_depth: True/" -e "s/align_depth.enable: False/align_depth.enable: True/" -e "s/enable_sync: False/enable_sync: True/" /etc/clearpath/sensors/config/camera_0.yaml && sudo systemctl restart clearpath-sensors.service
+```
+
+## 3DGS keyframe capture
+
+```bash
+python3 "/home/sol/Robohub Jackal/jackal/jackal_keyframe_recorder.py" --name <session>   # laptop; Ctrl+C downloads
+conda activate habitat
+python3 ~/habitat-sim-main/examples/train_splat_on_demand.py --recon-dir ~/habitat-sim-main/output/<session> --start
+python3 ~/habitat-sim-main/examples/train_splat_on_demand.py --recon-dir ~/habitat-sim-main/output/<session> --export
+```
+
+View: `cd ~/habitat-sim-main/"html veiwer" && python3 -m http.server 8765`
+→ http://localhost:8765/view_ply.html → drag in the exported `splat.ply`.
+
 ## Cleanup / panic
 
 ```bash
