@@ -20,7 +20,9 @@ from __future__ import annotations
 
 import argparse
 import base64
+import json
 import math
+import os
 import sys
 import threading
 import time
@@ -32,6 +34,9 @@ from jackal_teleop_gui import HOST, USER, PASSWORD, remote_python_cmd
 
 MAP_TOPIC = "/jackal1/map"
 NAV_ACTION = "/jackal1/navigate_to_pose"
+# Objects saved from the habitat dashboard's YOLO window ("Save to memory…")
+OBJECTS_JSON = "/home/sol/habitat-sim-main/output/recon/object_memory.json"
+GOAL_STANDOFF = 0.8  # stop this many metres in front of a clicked object
 TAG = "JKL_MAPVIEW"  # deliberately does NOT contain JACKAL_GUI — the teleop
 # GUI pkills that pattern at startup and must not kill a running map viewer.
 
@@ -379,6 +384,8 @@ class MapWindow:
         self.zoom = 1  # >0 magnify, <0 subsample
         self.trail: list[tuple[float, float]] = []
         self.goal: tuple[float, float] | None = None
+        self.objects: list[dict] = []
+        self._obj_mtime = 0.0
         self.root = tk.Tk()
         self.root.title("Jackal SLAM map — left-click: GO, Esc/red button: E-STOP")
         top = tk.Frame(self.root)
@@ -439,6 +446,27 @@ class MapWindow:
         self.estop_btn.config(text="RELEASE\nE-STOP", bg="#555555",
                               activebackground="#444444")
 
+    def _refresh_objects(self):
+        try:
+            st = os.stat(OBJECTS_JSON)
+            if st.st_mtime == self._obj_mtime:
+                return
+            self._obj_mtime = st.st_mtime
+            with open(OBJECTS_JSON) as f:
+                data = json.load(f)
+            self.objects = [r for r in data.get("rows", [])
+                            if r.get("status") == "active" and len(r.get("xyz", [])) >= 2]
+        except Exception:
+            self.objects = []
+
+    def _object_near(self, x: float, y: float, radius_m: float = 0.45):
+        best, best_d = None, radius_m
+        for o in self.objects:
+            d = math.hypot(o["xyz"][0] - x, o["xyz"][1] - y)
+            if d < best_d:
+                best, best_d = o, d
+        return best
+
     def _on_click(self, event):
         if self.cli.estop:
             return
@@ -447,11 +475,35 @@ class MapWindow:
             return
         x, y = pt
         _, pose = self.cli.snapshot()
+        from tkinter import messagebox
+
+        obj = self._object_near(x, y)
+        if obj is not None and pose is not None:
+            # goal = standoff point between robot and object, facing it
+            ox_, oy_ = obj["xyz"][0], obj["xyz"][1]
+            dx, dy = ox_ - pose[0], oy_ - pose[1]
+            d = math.hypot(dx, dy)
+            back = min(GOAL_STANDOFF, d * 0.5)
+            gx = ox_ - dx / max(d, 1e-6) * back
+            gy = oy_ - dy / max(d, 1e-6) * back
+            yaw = math.atan2(oy_ - gy, ox_ - gx)
+            self.goal = (gx, gy)
+            self.cli.nav_status = "confirm goal?"
+            if messagebox.askyesno(
+                    "Go to object?",
+                    f"Drive to '{obj['label']}' at ({ox_:.2f}, {oy_:.2f})\n"
+                    f"(stops {back:.1f} m in front)?", parent=self.root):
+                self.cli.nav_status = f"→ {obj['label']}"
+                self.cli.send_goal(gx, gy, yaw)
+            else:
+                self.goal = None
+                self.cli.nav_status = ""
+            return
+
         yaw = math.atan2(y - pose[1], x - pose[0]) if pose else 0.0
         # show the marker first, then ask before sending anything
         self.goal = (x, y)
         self.cli.nav_status = "confirm goal?"
-        from tkinter import messagebox
         dist = math.hypot(x - pose[0], y - pose[1]) if pose else None
         dist_s = f" ({dist:.1f} m away)" if dist is not None else ""
         if messagebox.askyesno(
@@ -507,6 +559,17 @@ class MapWindow:
                 return ((mx - ox) / res * s, (h - 1 - (my - oy) / res) * s)
 
             self.canvas.delete("overlay")
+            self._refresh_objects()
+            for o in self.objects:
+                px, py = to_px(o["xyz"][0], o["xyz"][1])
+                r = 6
+                self.canvas.create_rectangle(px - r, py - r, px + r, py + r,
+                                             outline="#ff8800", width=2,
+                                             tags="overlay")
+                self.canvas.create_text(px + r + 3, py - r - 3,
+                                        text=o["label"], fill="#ff8800",
+                                        anchor="w", tags="overlay",
+                                        font=("Helvetica", 9, "bold"))
             if self.goal:
                 gx, gy = to_px(*self.goal)
                 r = 6
