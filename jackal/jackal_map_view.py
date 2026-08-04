@@ -52,6 +52,8 @@ from tf2_ros.buffer import Buffer
 from tf2_ros.transform_listener import TransformListener
 from rclpy.action import ActionClient
 from nav2_msgs.action import NavigateToPose
+from geometry_msgs.msg import Twist
+from action_msgs.srv import CancelGoal
 
 class MapStream(Node):
     def __init__(self):
@@ -68,8 +70,34 @@ class MapStream(Node):
         self._tf = TransformListener(self._buf, self)
         self._ac = ActionClient(self, NavigateToPose, "%(nav_action)s")
         self._goal_handle = None
+        self._estop = False
+        cmd_qos = QoSProfile(
+            depth=10,
+            reliability=ReliabilityPolicy.BEST_EFFORT,
+            durability=DurabilityPolicy.VOLATILE,
+            history=HistoryPolicy.KEEP_LAST,
+        )
+        self._cmd_pub = self.create_publisher(Twist, "/jackal1/cmd_vel", cmd_qos)
+        # cancel-ALL-goals service of the nav action server — works even for
+        # goals this node never sent (e.g. after a viewer restart)
+        self._cancel_cli = self.create_client(
+            CancelGoal, "%(nav_action)s/_action/cancel_goal")
         self.create_subscription(OccupancyGrid, "%(map_topic)s", self._on_map, qos)
         self.create_timer(1.0, self._tick)
+        self.create_timer(0.02, self._estop_tick)  # 50 Hz zeros while latched
+
+    def _estop_tick(self):
+        if self._estop:
+            self._cmd_pub.publish(Twist())
+
+    def set_estop(self, engaged):
+        self._estop = engaged
+        if engaged:
+            self.cancel()
+            self._cmd_pub.publish(Twist())
+            self._say("N ESTOP")
+        else:
+            self._say("N estop_released")
 
     def _on_map(self, msg):
         self._map = msg
@@ -79,6 +107,9 @@ class MapStream(Node):
         sys.stdout.flush()
 
     def send_goal(self, x, y, yaw):
+        if self._estop:
+            self._say("N ESTOP")
+            return
         if not self._ac.wait_for_server(timeout_sec=2.0):
             self._say("N no_nav2")
             return
@@ -118,7 +149,11 @@ class MapStream(Node):
     def cancel(self):
         if self._goal_handle is not None:
             self._goal_handle.cancel_goal_async()
-            self._say("N canceling")
+        # belt & braces: cancel every active goal on the server
+        # (empty request = cancel all)
+        if self._cancel_cli.service_is_ready():
+            self._cancel_cli.call_async(CancelGoal.Request())
+        self._say("N canceling")
 
     def _tick(self):
         m = self._map
@@ -155,6 +190,8 @@ def reader():
         line = line.strip()
         if line == "C":
             node.cancel()
+        elif line.startswith("S "):
+            node.set_estop(line.split()[1] == "1")
         elif line.startswith("G "):
             p = line.split()
             if len(p) >= 4:
@@ -177,6 +214,7 @@ class MapClient:
     def __init__(self):
         self.status = "connecting…"
         self.nav_status = ""
+        self.estop = False
         self.map = None  # (w, h, ox, oy, res, gray_bytes)
         self.pose = None  # (x, y, yaw)
         self.map_time = 0.0
@@ -203,6 +241,10 @@ class MapClient:
 
     def cancel_goal(self):
         self._send("C")
+
+    def set_estop(self, engaged: bool):
+        self.estop = engaged
+        self._send("S 1" if engaged else "S 0")
 
     def _send(self, line: str):
         ch = self._channel
@@ -319,16 +361,24 @@ class MapWindow:
         self.trail: list[tuple[float, float]] = []
         self.goal: tuple[float, float] | None = None
         self.root = tk.Tk()
-        self.root.title("Jackal SLAM map — left-click: GO, right-click/Esc: cancel")
+        self.root.title("Jackal SLAM map — left-click: GO, Esc/red button: E-STOP")
+        top = tk.Frame(self.root)
+        top.pack(fill=tk.X)
+        self.estop_btn = tk.Button(
+            top, text="E-STOP", font=("Helvetica", 16, "bold"),
+            fg="white", bg="#cc0000", activebackground="#990000",
+            activeforeground="white", command=self._toggle_estop)
+        self.estop_btn.pack(side=tk.RIGHT, fill=tk.Y, padx=4, pady=4, ipadx=16)
         self.status_var = tk.StringVar(value="starting…")
-        tk.Label(self.root, textvariable=self.status_var, anchor="w").pack(fill=tk.X)
+        tk.Label(top, textvariable=self.status_var, anchor="w",
+                 justify="left").pack(side=tk.LEFT, fill=tk.X, expand=True)
         self.canvas = tk.Canvas(self.root, width=800, height=800, bg="#808080")
         self.canvas.pack(fill=tk.BOTH, expand=True)
         self.photo = None
         self._last_map_time = 0.0
         self.canvas.bind("<Button-1>", self._on_click)
         self.canvas.bind("<Button-3>", lambda e: self._cancel())
-        self.root.bind("<Escape>", lambda e: self._cancel())
+        self.root.bind("<Escape>", lambda e: self._engage_estop())
         self.root.bind("+", lambda e: self._set_zoom(1))
         self.root.bind("=", lambda e: self._set_zoom(1))
         self.root.bind("-", lambda e: self._set_zoom(-1))
@@ -347,7 +397,23 @@ class MapWindow:
         y = oy + (h - 1 - cy / s) * res
         return (x, y)
 
+    def _toggle_estop(self):
+        if self.cli.estop:
+            self.cli.set_estop(False)
+            self.estop_btn.config(text="E-STOP", bg="#cc0000",
+                                  activebackground="#990000")
+        else:
+            self._engage_estop()
+
+    def _engage_estop(self):
+        self.goal = None
+        self.cli.set_estop(True)
+        self.estop_btn.config(text="RELEASE\nE-STOP", bg="#555555",
+                              activebackground="#444444")
+
     def _on_click(self, event):
+        if self.cli.estop:
+            return
         pt = self._to_map(self.canvas.canvasx(event.x), self.canvas.canvasy(event.y))
         if pt is None:
             return
