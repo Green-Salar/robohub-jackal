@@ -1,16 +1,19 @@
 #!/usr/bin/env python3
-"""Semi-live SLAM map viewer for the Jackal.
+"""Semi-live SLAM map viewer + Nav2 click-and-go for the Jackal.
 
 Runs an ephemeral rclpy node on the robot over SSH (same transport as
 jackal_teleop_gui.py — nothing installed, dies when this window closes).
 The node streams the occupancy grid (zlib+base64) and the robot's pose in
 the map frame; this side renders it in a Tk window with the driven trail.
 
+With Nav2 running on the robot (see JACKAL_COMMANDS.md), LEFT-CLICK on the
+map sends the robot there; RIGHT-CLICK (or Esc) cancels the goal.
+
 Usage:
   python3 jackal_map_view.py             # live window
   python3 jackal_map_view.py --snapshot out.png   # one frame, no GUI (test)
 
-Keys:  +/- zoom, t clear trail.
+Keys:  +/- zoom, t clear trail, Esc cancel goal.
 """
 
 from __future__ import annotations
@@ -28,11 +31,12 @@ import paramiko
 from jackal_teleop_gui import HOST, USER, PASSWORD, remote_python_cmd
 
 MAP_TOPIC = "/jackal1/map"
+NAV_ACTION = "/jackal1/navigate_to_pose"
 TAG = "JKL_MAPVIEW"  # deliberately does NOT contain JACKAL_GUI — the teleop
 # GUI pkills that pattern at startup and must not kill a running map viewer.
 
 REMOTE_MAP = r'''
-import base64, math, sys, time, zlib
+import base64, math, sys, threading, time, zlib
 import numpy as np
 import rclpy
 from rclpy.node import Node
@@ -46,6 +50,8 @@ rclpy.init(args=["--ros-args", "-r", "/tf:=/jackal1/tf",
 
 from tf2_ros.buffer import Buffer
 from tf2_ros.transform_listener import TransformListener
+from rclpy.action import ActionClient
+from nav2_msgs.action import NavigateToPose
 
 class MapStream(Node):
     def __init__(self):
@@ -60,11 +66,59 @@ class MapStream(Node):
         self._sent_stamp = None
         self._buf = Buffer()
         self._tf = TransformListener(self._buf, self)
+        self._ac = ActionClient(self, NavigateToPose, "%(nav_action)s")
+        self._goal_handle = None
         self.create_subscription(OccupancyGrid, "%(map_topic)s", self._on_map, qos)
         self.create_timer(1.0, self._tick)
 
     def _on_map(self, msg):
         self._map = msg
+
+    def _say(self, line):
+        sys.stdout.write(line + "\n")
+        sys.stdout.flush()
+
+    def send_goal(self, x, y, yaw):
+        if not self._ac.wait_for_server(timeout_sec=2.0):
+            self._say("N no_nav2")
+            return
+        g = NavigateToPose.Goal()
+        g.pose.header.frame_id = "map"
+        g.pose.header.stamp = self.get_clock().now().to_msg()
+        g.pose.pose.position.x = x
+        g.pose.pose.position.y = y
+        g.pose.pose.orientation.z = math.sin(yaw / 2.0)
+        g.pose.pose.orientation.w = math.cos(yaw / 2.0)
+        fut = self._ac.send_goal_async(g)
+        fut.add_done_callback(self._on_goal_resp)
+        self._say("N sent")
+
+    def _on_goal_resp(self, fut):
+        try:
+            gh = fut.result()
+        except Exception as e:
+            self._say("N error")
+            return
+        if not gh.accepted:
+            self._say("N rejected")
+            return
+        self._goal_handle = gh
+        self._say("N accepted")
+        gh.get_result_async().add_done_callback(self._on_result)
+
+    def _on_result(self, fut):
+        names = {4: "succeeded", 5: "canceled", 6: "aborted"}
+        try:
+            st = fut.result().status
+        except Exception:
+            st = -1
+        self._say("N " + names.get(st, "done_%%d" %% st))
+        self._goal_handle = None
+
+    def cancel(self):
+        if self._goal_handle is not None:
+            self._goal_handle.cancel_goal_async()
+            self._say("N canceling")
 
     def _tick(self):
         m = self._map
@@ -79,7 +133,7 @@ class MapStream(Node):
                 img = np.flipud(gray.reshape(m.info.height, m.info.width))
                 b64 = base64.b64encode(zlib.compress(img.tobytes(), 6)).decode()
                 o = m.info.origin.position
-                sys.stdout.write("M %%d %%d %%.3f %%.3f %%.4f %%s\n" %% (
+                self._say("M %%d %%d %%.3f %%.3f %%.4f %%s" %% (
                     m.info.width, m.info.height, o.x, o.y, m.info.resolution, b64))
         try:
             t = self._buf.lookup_transform("map", "base_link", Time())
@@ -87,12 +141,29 @@ class MapStream(Node):
             yaw = math.atan2(2.0 * (q.w * q.z + q.x * q.y),
                              1.0 - 2.0 * (q.y * q.y + q.z * q.z))
             p = t.transform.translation
-            sys.stdout.write("P %%.3f %%.3f %%.3f\n" %% (p.x, p.y, yaw))
+            self._say("P %%.3f %%.3f %%.3f" %% (p.x, p.y, yaw))
         except Exception:
             pass
-        sys.stdout.flush()
 
 node = MapStream()
+
+def reader():
+    while True:
+        line = sys.stdin.readline()
+        if not line:
+            break
+        line = line.strip()
+        if line == "C":
+            node.cancel()
+        elif line.startswith("G "):
+            p = line.split()
+            if len(p) >= 4:
+                try:
+                    node.send_goal(float(p[1]), float(p[2]), float(p[3]))
+                except ValueError:
+                    pass
+
+threading.Thread(target=reader, daemon=True).start()
 try:
     rclpy.spin(node)
 except KeyboardInterrupt:
@@ -101,10 +172,11 @@ except KeyboardInterrupt:
 
 
 class MapClient:
-    """SSH connection + line protocol → latest map/pose."""
+    """SSH connection + line protocol → latest map/pose, goal sending."""
 
     def __init__(self):
         self.status = "connecting…"
+        self.nav_status = ""
         self.map = None  # (w, h, ox, oy, res, gray_bytes)
         self.pose = None  # (x, y, yaw)
         self.map_time = 0.0
@@ -126,6 +198,21 @@ class MapClient:
             except Exception:
                 pass
 
+    def send_goal(self, x: float, y: float, yaw: float):
+        self._send(f"G {x:.3f} {y:.3f} {yaw:.3f}")
+
+    def cancel_goal(self):
+        self._send("C")
+
+    def _send(self, line: str):
+        ch = self._channel
+        if ch is None:
+            return
+        try:
+            ch.sendall((line + "\n").encode())
+        except Exception as e:
+            self.nav_status = f"send failed: {e}"
+
     def _loop(self):
         try:
             c = paramiko.SSHClient()
@@ -138,7 +225,8 @@ class MapClient:
             _, out, _ = c.exec_command("pkill -f 'JKL_[M]APVIEW'; true", timeout=10)
             out.channel.recv_exit_status()
 
-            script = REMOTE_MAP % {"map_topic": MAP_TOPIC}
+            script = REMOTE_MAP % {"map_topic": MAP_TOPIC,
+                                   "nav_action": NAV_ACTION}
             transport = c.get_transport()
             channel = transport.open_session()
             channel.get_pty()  # remote dies with this connection
@@ -177,6 +265,11 @@ class MapClient:
                 _, x, y, yaw = line.split(b" ", 3)
                 with self._lock:
                     self.pose = (float(x), float(y), float(yaw))
+            elif line.startswith(b"N "):
+                s = line[2:].decode(errors="replace")
+                if s == "no_nav2":
+                    s = "Nav2 not running on robot? (no action server)"
+                self.nav_status = s
         except Exception:
             pass
 
@@ -224,20 +317,49 @@ class MapWindow:
         self.cli = cli
         self.zoom = 1  # >0 magnify, <0 subsample
         self.trail: list[tuple[float, float]] = []
+        self.goal: tuple[float, float] | None = None
         self.root = tk.Tk()
-        self.root.title("Jackal SLAM map (semi-live)")
+        self.root.title("Jackal SLAM map — left-click: GO, right-click/Esc: cancel")
         self.status_var = tk.StringVar(value="starting…")
         tk.Label(self.root, textvariable=self.status_var, anchor="w").pack(fill=tk.X)
         self.canvas = tk.Canvas(self.root, width=800, height=800, bg="#808080")
         self.canvas.pack(fill=tk.BOTH, expand=True)
         self.photo = None
         self._last_map_time = 0.0
+        self.canvas.bind("<Button-1>", self._on_click)
+        self.canvas.bind("<Button-3>", lambda e: self._cancel())
+        self.root.bind("<Escape>", lambda e: self._cancel())
         self.root.bind("+", lambda e: self._set_zoom(1))
         self.root.bind("=", lambda e: self._set_zoom(1))
         self.root.bind("-", lambda e: self._set_zoom(-1))
         self.root.bind("t", lambda e: self.trail.clear())
         self.root.protocol("WM_DELETE_WINDOW", self._close)
         self.root.after(200, self._tick)
+
+    # pixel ↔ map-frame conversion (map image is v-flipped)
+    def _to_map(self, cx: float, cy: float):
+        m, _ = self.cli.snapshot()
+        if not m:
+            return None
+        w, h, ox, oy, res, _g = m
+        s = self._scale()
+        x = ox + (cx / s) * res
+        y = oy + (h - 1 - cy / s) * res
+        return (x, y)
+
+    def _on_click(self, event):
+        pt = self._to_map(self.canvas.canvasx(event.x), self.canvas.canvasy(event.y))
+        if pt is None:
+            return
+        x, y = pt
+        _, pose = self.cli.snapshot()
+        yaw = math.atan2(y - pose[1], x - pose[0]) if pose else 0.0
+        self.goal = (x, y)
+        self.cli.nav_status = "sending…"
+        self.cli.send_goal(x, y, yaw)
+
+    def _cancel(self):
+        self.cli.cancel_goal()
 
     def _set_zoom(self, d: int):
         self.zoom = max(-4, min(4, self.zoom + d))
@@ -267,34 +389,44 @@ class MapWindow:
                 self.canvas.config(
                     scrollregion=(0, 0, img.width(), img.height()))
             s = self._scale()
+
+            def to_px(mx: float, my: float):
+                return ((mx - ox) / res * s, (h - 1 - (my - oy) / res) * s)
+
+            self.canvas.delete("overlay")
+            if self.goal:
+                gx, gy = to_px(*self.goal)
+                r = 6
+                self.canvas.create_oval(gx - r, gy - r, gx + r, gy + r,
+                                        outline="#00a000", width=3, tags="overlay")
+                self.canvas.create_line(gx - r, gy, gx + r, gy,
+                                        fill="#00a000", tags="overlay")
+                self.canvas.create_line(gx, gy - r, gx, gy + r,
+                                        fill="#00a000", tags="overlay")
             if pose:
                 x, y, yaw = pose
                 if not self.trail or \
                         (self.trail[-1][0] - x) ** 2 + (self.trail[-1][1] - y) ** 2 > 0.01:
                     self.trail.append((x, y))
-                px = (x - ox) / res * s
-                py = (h - 1 - (y - oy) / res) * s
-                r = max(4.0, 0.3 / res * s)  # ~jackal-sized dot
-                hx = px + r * 1.6 * math.cos(-yaw)
-                hy = py + r * 1.6 * math.sin(-yaw)
-                self.canvas.delete("robot")
                 if len(self.trail) > 1:
                     pts = []
                     for tx, ty in self.trail:
-                        pts += [(tx - ox) / res * s,
-                                (h - 1 - (ty - oy) / res) * s]
+                        pts += to_px(tx, ty)
                     self.canvas.create_line(*pts, fill="#3070ff",
-                                            width=2, tags="robot")
+                                            width=2, tags="overlay")
+                px, py = to_px(x, y)
+                r = max(4.0, 0.3 / res * s)  # ~jackal-sized dot
+                hx = px + r * 1.6 * math.cos(-yaw)
+                hy = py + r * 1.6 * math.sin(-yaw)
                 self.canvas.create_oval(px - r, py - r, px + r, py + r,
-                                        fill="#d03030", outline="", tags="robot")
+                                        fill="#d03030", outline="", tags="overlay")
                 self.canvas.create_line(px, py, hx, hy, fill="#ffffff",
-                                        width=2, tags="robot")
+                                        width=2, tags="overlay")
         age = time.time() - self.cli.map_time if self.cli.map_time else 0
-        pose_s = ""
-        if pose:
-            pose_s = f" | robot ({pose[0]:.1f}, {pose[1]:.1f})"
+        pose_s = f" | robot ({pose[0]:.1f}, {pose[1]:.1f})" if pose else ""
+        nav_s = f" | nav: {self.cli.nav_status}" if self.cli.nav_status else ""
         self.status_var.set(
-            f"{self.cli.status} | updated {age:.0f}s ago{pose_s} | +/- zoom, t clears trail")
+            f"{self.cli.status} | {age:.0f}s ago{pose_s}{nav_s}")
         self.root.after(300, self._tick)
 
     def _close(self):
@@ -306,7 +438,8 @@ class MapWindow:
 
 
 def main() -> int:
-    ap = argparse.ArgumentParser(description="Semi-live Jackal SLAM map viewer")
+    ap = argparse.ArgumentParser(
+        description="Semi-live Jackal SLAM map viewer + Nav2 click-and-go")
     ap.add_argument("--snapshot", metavar="OUT",
                     help="save one frame to OUT (.png/.pgm) and exit — no GUI")
     args = ap.parse_args()

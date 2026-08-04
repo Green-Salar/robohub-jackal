@@ -1,0 +1,7 @@
+{
+  "permissions": {
+    "allow": [
+      "Bash(python3 jssh.py 'pgrep -af \"teleop\\\\|estop\" | grep -v pgrep || echo \"none running\"')"
+    ]
+  }
+}

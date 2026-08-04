@@ -28,7 +28,9 @@ ros2 topic echo /jackal1/sensors/lidar3d_0/points --once --qos-reliability best_
 If topics are missing, restart the stack (motors stop briefly):
 
 ```bash
-sudo systemctl restart clearpath-robot.service
+sudo systemctl restart clearpath-robot.service      # everything
+sudo systemctl restart clearpath-platform.service   # motors/base only
+sudo systemctl restart clearpath-sensors.service    # camera/lidar/IMU only
 ```
 
 ## Drive — keyboard (on robot, quickest)
@@ -88,6 +90,54 @@ Fetch + view it on the laptop:
 ```bash
 scp administrator@129.97.71.36:maps/robohub.pgm /tmp/ && xdg-open /tmp/robohub.pgm
 ```
+
+### Continue a previous map (don't start from scratch)
+
+While SLAM runs, save the pose-graph (not just the image):
+
+```bash
+ros2 service call /jackal1/slam_toolbox/serialize_map slam_toolbox/srv/SerializePoseGraph "{filename: '/home/administrator/maps/robohub_graph'}"
+```
+
+Next session, park the robot near where mapping originally started, then add
+these to the SLAM start command (after `--params-file ~/slam_jackal1.yaml`):
+
+```bash
+-p map_file_name:=/home/administrator/maps/robohub_graph -p map_start_at_dock:=true
+```
+
+## Nav2 — click-and-go
+
+Prereqs: SLAM running (it is the localizer — keep its terminal open) and the
+one-time setup below. **Close the teleop GUI while Nav2 drives** — it streams
+zero-velocity on the same `cmd_vel` input and the two will fight.
+
+One-time setup (on robot; copies Clearpath's j100 Nav2 config+launch into
+`~/nav2_cfg` with the scan topic fixed to the Velodyne):
+
+```bash
+mkdir -p ~/nav2_cfg/config/j100
+sed 's|topic: sensors/lidar2d_0/scan|topic: /jackal1/sensors/lidar3d_0/scan|g' /opt/ros/humble/share/clearpath_nav2_demos/config/j100/nav2.yaml > ~/nav2_cfg/config/j100/nav2.yaml
+sed "s|pkg_clearpath_nav2_demos = get_package_share_directory('clearpath_nav2_demos')|pkg_clearpath_nav2_demos = '/home/administrator/nav2_cfg'|" /opt/ros/humble/share/clearpath_nav2_demos/launch/nav2.launch.py > ~/nav2_cfg/nav2.launch.py
+```
+
+Start Nav2 (on robot, second terminal next to SLAM; Ctrl+C stops it and the
+robot):
+
+```bash
+source /etc/clearpath/setup.bash && ros2 launch ~/nav2_cfg/nav2.launch.py
+```
+
+Wait for `Managed nodes are active` / `Creating bond timer` spam to settle,
+then on the laptop:
+
+```bash
+python3 "/home/sol/Robohub Jackal/jackal/jackal_map_view.py"
+```
+
+**Left-click** a free (white) spot on the map → robot drives there
+(status bar shows `nav: accepted → succeeded/aborted`).
+**Right-click or Esc** cancels the goal. Physical Motion-Stop always wins.
 
 ## Camera
 
