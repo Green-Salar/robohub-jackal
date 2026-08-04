@@ -54,6 +54,7 @@ from rclpy.action import ActionClient
 from nav2_msgs.action import NavigateToPose
 from geometry_msgs.msg import Twist
 from action_msgs.srv import CancelGoal
+from nav2_msgs.msg import SpeedLimit
 
 class MapStream(Node):
     def __init__(self):
@@ -82,6 +83,8 @@ class MapStream(Node):
         # goals this node never sent (e.g. after a viewer restart)
         self._cancel_cli = self.create_client(
             CancelGoal, "%(nav_action)s/_action/cancel_goal")
+        self._speed_pub = self.create_publisher(
+            SpeedLimit, "/jackal1/speed_limit", 10)
         self.create_subscription(OccupancyGrid, "%(map_topic)s", self._on_map, qos)
         self.create_timer(1.0, self._tick)
         self.create_timer(0.02, self._estop_tick)  # 50 Hz zeros while latched
@@ -89,6 +92,14 @@ class MapStream(Node):
     def _estop_tick(self):
         if self._estop:
             self._cmd_pub.publish(Twist())
+
+    def set_speed_pct(self, pct):
+        m = SpeedLimit()
+        m.header.frame_id = "map"
+        m.header.stamp = self.get_clock().now().to_msg()
+        m.percentage = True
+        m.speed_limit = float(max(10.0, min(100.0, pct)))
+        self._speed_pub.publish(m)
 
     def set_estop(self, engaged):
         self._estop = engaged
@@ -192,6 +203,11 @@ def reader():
             node.cancel()
         elif line.startswith("S "):
             node.set_estop(line.split()[1] == "1")
+        elif line.startswith("L "):
+            try:
+                node.set_speed_pct(float(line.split()[1]))
+            except ValueError:
+                pass
         elif line.startswith("G "):
             p = line.split()
             if len(p) >= 4:
@@ -245,6 +261,9 @@ class MapClient:
     def set_estop(self, engaged: bool):
         self.estop = engaged
         self._send("S 1" if engaged else "S 0")
+
+    def set_speed_pct(self, pct: float):
+        self._send(f"L {pct:.0f}")
 
     def _send(self, line: str):
         ch = self._channel
@@ -369,6 +388,15 @@ class MapWindow:
             fg="white", bg="#cc0000", activebackground="#990000",
             activeforeground="white", command=self._toggle_estop)
         self.estop_btn.pack(side=tk.RIGHT, fill=tk.Y, padx=4, pady=4, ipadx=16)
+        self.speed_var = tk.IntVar(value=50)
+        self._sent_speed = None
+        self._last_speed_send = 0.0
+        speed_box = tk.Frame(top)
+        speed_box.pack(side=tk.RIGHT, padx=8)
+        tk.Label(speed_box, text="speed %").pack()
+        tk.Scale(speed_box, from_=10, to=100, orient=tk.HORIZONTAL,
+                 variable=self.speed_var, length=140,
+                 showvalue=True).pack()
         self.status_var = tk.StringVar(value="starting…")
         tk.Label(top, textvariable=self.status_var, anchor="w",
                  justify="left").pack(side=tk.LEFT, fill=tk.X, expand=True)
@@ -437,6 +465,14 @@ class MapWindow:
         return float(self.zoom) if self.zoom > 0 else 1.0 / -self.zoom
 
     def _tick(self):
+        # push speed limit on change, and re-send every 5 s so it survives
+        # a Nav2 restart (which resets the limit to 100%)
+        now = time.time()
+        pct = self.speed_var.get()
+        if pct != self._sent_speed or now - self._last_speed_send > 5.0:
+            self._sent_speed = pct
+            self._last_speed_send = now
+            self.cli.set_speed_pct(pct)
         m, pose = self.cli.snapshot()
         if m:
             w, h, ox, oy, res, gray = m
