@@ -54,17 +54,17 @@ startup. `--no-cam` disables the camera preview.
 
 ## SLAM / mapping
 
-One-time per robot (creates `~/slam_jackal1.yaml`, the J100 config with the
+One-time per robot (creates `~/salar/slam_jackal1.yaml`, the J100 config with the
 scan topic fixed from `lidar2d_0` to the Velodyne's `lidar3d_0`):
 
 ```bash
-sed -e 's|^slam_toolbox:|/**:|' -e 's|lidar2d_0|lidar3d_0|' /opt/ros/humble/share/clearpath_nav2_demos/config/j100/slam.yaml > ~/slam_jackal1.yaml
+mkdir -p ~/salar && sed -e 's|^slam_toolbox:|/**:|' -e 's|lidar2d_0|lidar3d_0|' /opt/ros/humble/share/clearpath_nav2_demos/config/j100/slam.yaml > ~/salar/slam_jackal1.yaml
 ```
 
 Start SLAM (on robot, leave running while driving; Ctrl+C to stop):
 
 ```bash
-source /etc/clearpath/setup.bash && ros2 run slam_toolbox async_slam_toolbox_node --ros-args -r __ns:=/jackal1 -r /tf:=tf -r /tf_static:=tf_static -r /map:=map -r /map_metadata:=map_metadata --params-file ~/slam_jackal1.yaml
+source /etc/clearpath/setup.bash && ros2 run slam_toolbox async_slam_toolbox_node --ros-args -r __ns:=/jackal1 -r /tf:=tf -r /tf_static:=tf_static -r /map:=map -r /map_metadata:=map_metadata --params-file ~/salar/slam_jackal1.yaml
 ```
 
 Notes: `Message Filter dropping message` every few seconds is normal.
@@ -82,13 +82,13 @@ python3 "/home/sol/Robohub Jackal/jackal/jackal_map_view.py"
 Save the map (second robot terminal, while SLAM still runs):
 
 ```bash
-source /etc/clearpath/setup.bash && mkdir -p ~/maps && ros2 run nav2_map_server map_saver_cli -f ~/maps/robohub --ros-args -p map_subscribe_transient_local:=true -r map:=/jackal1/map
+source /etc/clearpath/setup.bash && mkdir -p ~/salar/maps && ros2 run nav2_map_server map_saver_cli -f ~/salar/maps/robohub --ros-args -p map_subscribe_transient_local:=true -r map:=/jackal1/map
 ```
 
 Fetch + view it on the laptop:
 
 ```bash
-scp administrator@129.97.71.36:maps/robohub.pgm /tmp/ && xdg-open /tmp/robohub.pgm
+scp administrator@129.97.71.36:salar/maps/robohub.pgm /tmp/ && xdg-open /tmp/robohub.pgm
 ```
 
 ### Continue a previous map (don't start from scratch)
@@ -96,14 +96,14 @@ scp administrator@129.97.71.36:maps/robohub.pgm /tmp/ && xdg-open /tmp/robohub.p
 While SLAM runs, save the pose-graph (not just the image):
 
 ```bash
-ros2 service call /jackal1/slam_toolbox/serialize_map slam_toolbox/srv/SerializePoseGraph "{filename: '/home/administrator/maps/robohub_graph'}"
+ros2 service call /jackal1/slam_toolbox/serialize_map slam_toolbox/srv/SerializePoseGraph "{filename: '/home/administrator/salar/maps/robohub_graph'}"
 ```
 
 Next session, park the robot near where mapping originally started, then add
-these to the SLAM start command (after `--params-file ~/slam_jackal1.yaml`):
+these to the SLAM start command (after `--params-file ~/salar/slam_jackal1.yaml`):
 
 ```bash
--p map_file_name:=/home/administrator/maps/robohub_graph -p map_start_at_dock:=true
+-p map_file_name:=/home/administrator/salar/maps/robohub_graph -p map_start_at_dock:=true
 ```
 
 ## Nav2 — click-and-go
@@ -113,19 +113,19 @@ one-time setup below. **Close the teleop GUI while Nav2 drives** — it streams
 zero-velocity on the same `cmd_vel` input and the two will fight.
 
 One-time setup (on robot; copies Clearpath's j100 Nav2 config+launch into
-`~/nav2_cfg` with the scan topic fixed to the Velodyne):
+`~/salar/nav2_cfg` with the scan topic fixed to the Velodyne):
 
 ```bash
-mkdir -p ~/nav2_cfg/config/j100
-sed 's|topic: sensors/lidar2d_0/scan|topic: /jackal1/sensors/lidar3d_0/scan|g' /opt/ros/humble/share/clearpath_nav2_demos/config/j100/nav2.yaml > ~/nav2_cfg/config/j100/nav2.yaml
-sed "s|pkg_clearpath_nav2_demos = get_package_share_directory('clearpath_nav2_demos')|pkg_clearpath_nav2_demos = '/home/administrator/nav2_cfg'|" /opt/ros/humble/share/clearpath_nav2_demos/launch/nav2.launch.py > ~/nav2_cfg/nav2.launch.py
+mkdir -p ~/salar/nav2_cfg/config/j100
+sed 's|topic: sensors/lidar2d_0/scan|topic: /jackal1/sensors/lidar3d_0/scan|g' /opt/ros/humble/share/clearpath_nav2_demos/config/j100/nav2.yaml > ~/salar/nav2_cfg/config/j100/nav2.yaml
+sed "s|pkg_clearpath_nav2_demos = get_package_share_directory('clearpath_nav2_demos')|pkg_clearpath_nav2_demos = '/home/administrator/salar/nav2_cfg'|" /opt/ros/humble/share/clearpath_nav2_demos/launch/nav2.launch.py > ~/salar/nav2_cfg/nav2.launch.py
 ```
 
 Start Nav2 (on robot, second terminal next to SLAM; Ctrl+C stops it and the
 robot):
 
 ```bash
-source /etc/clearpath/setup.bash && ros2 launch ~/nav2_cfg/nav2.launch.py
+source /etc/clearpath/setup.bash && ros2 launch ~/salar/nav2_cfg/nav2.launch.py
 ```
 
 Wait for `Managed nodes are active` / `Creating bond timer` spam to settle,
@@ -144,6 +144,39 @@ python3 "/home/sol/Robohub Jackal/jackal/jackal_map_view.py"
 - Browser stream (robot-side MJPEG server on `:8080`, single client): script in `jackal_todo.md`.
 - One-shot frame + 5 FPS SSH viewers: see `jackal_notes.md` and `../jackal_cam not Good/`.
 - Topic: `/jackal1/sensors/camera_0/color/compressed` (JPEG), intrinsics on `.../color/camera_info`.
+
+## Robot footprint, backup, restore (lab robot!)
+
+**Everything we put on the robot lives in `/home/administrator/salar/`** —
+no packages installed, no system/Clearpath files modified, no services
+changed. Contents: `slam_jackal1.yaml`, `maps/`, `nav2_cfg/`.
+
+One-time migration if files were created at the old paths (on robot):
+
+```bash
+mkdir -p ~/salar/maps && mv ~/slam_jackal1.yaml ~/salar/ 2>/dev/null; mv ~/maps/* ~/salar/maps/ 2>/dev/null; rmdir ~/maps 2>/dev/null; rm -rf ~/nav2_cfg; ls -R ~/salar
+```
+
+(after migrating, redo the Nav2 one-time setup above — its launch file
+contains the folder path.)
+
+Backup the whole robot-side folder to the laptop (run on laptop):
+
+```bash
+ssh administrator@129.97.71.36 'tar czf - -C /home/administrator salar' > "/home/sol/Robohub Jackal/jackal/salar_robot_backup_$(date +%Y%m%d).tar.gz"
+```
+
+Restore onto a freshly reset robot (run on laptop):
+
+```bash
+cat "/home/sol/Robohub Jackal/jackal/salar_robot_backup_"*.tar.gz | ssh administrator@129.97.71.36 'tar xzf - -C /home/administrator'
+```
+
+Return the robot to stock (run on robot — removes everything we ever added):
+
+```bash
+rm -rf ~/salar
+```
 
 ## Cleanup / panic
 
