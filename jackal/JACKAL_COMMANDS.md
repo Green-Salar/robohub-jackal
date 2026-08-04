@@ -1,5 +1,91 @@
 # Jackal1 — command reference
 
+## ⚡ Full session quick start (in order)
+
+**0. Robot on** — release the physical Motion-Stop on the rear HMI.
+
+**1. Robot SSH #1** — `ssh administrator@129.97.71.36`. If the robot was
+rebooted, depth reverted to off; re-enable it:
+
+```bash
+sed -i -e "s/enable_depth: False/enable_depth: True/" -e "s/align_depth.enable: False/align_depth.enable: True/" -e "s/enable_sync: False/enable_sync: True/" /etc/clearpath/sensors/config/camera_0.yaml && sudo systemctl restart clearpath-sensors.service
+```
+
+Sanity: `ros2 topic list | grep -c jackal1` (should be ~60; if the CLI
+crashes with `!rclpy.ok()`: `ros2 daemon stop && ros2 daemon start`).
+
+**2. Same terminal — SLAM** (leave running; robot's spot = map origin):
+
+```bash
+source /etc/clearpath/setup.bash && ros2 run slam_toolbox async_slam_toolbox_node --ros-args -r __ns:=/jackal1 -r /tf:=tf -r /tf_static:=tf_static -r /map:=map -r /map_metadata:=map_metadata --params-file ~/salar/slam_jackal1.yaml
+```
+
+(To continue a previous map instead: park at the original start and append
+`-p map_file_name:=/home/administrator/salar/maps/robohub_graph -p map_start_at_dock:=true`)
+
+**3. Robot SSH #2 — Nav2** (leave running):
+
+```bash
+source /etc/clearpath/setup.bash && ros2 launch ~/salar/nav2_cfg/nav2.launch.py
+```
+
+**4. Laptop — map viewer** (click-to-go, objects, E-STOP, speed slider):
+
+```bash
+python3 "/home/sol/Robohub Jackal/jackal/jackal_map_view.py"
+```
+
+**5. Laptop — live bridge** (feeds the habitat dashboard):
+
+```bash
+python3 "/home/sol/Robohub Jackal/jackal/jackal_live_bridge.py" --fps 2
+```
+
+**6. Laptop — habitat dashboard** (YOLO / Gemini / object memory):
+
+```bash
+conda activate habitat && python3 ~/habitat-sim-main/examples/recon_dashboard.py
+```
+
+**7. Laptop — teleop GUI** (optional; safe next to Nav2):
+
+```bash
+python3 "/home/sol/Robohub Jackal/jackal/jackal_teleop_gui.py"
+```
+
+Drive a small loop so the map fills in, then: click map → Yes → go.
+YOLO detect → "Save to memory…" → orange marker on map → click it → go.
+
+**8. Optional — 3DGS capture & train** (laptop; drive ~100+ keyframes):
+
+```bash
+python3 "/home/sol/Robohub Jackal/jackal/jackal_keyframe_recorder.py" --name scanN   # Ctrl+C downloads
+conda activate habitat && python3 ~/habitat-sim-main/examples/train_splat_on_demand.py --recon-dir ~/habitat-sim-main/output/scanN --start
+python3 ~/habitat-sim-main/examples/train_splat_on_demand.py --recon-dir ~/habitat-sim-main/output/scanN --export
+cd ~/habitat-sim-main/"html veiwer" && python3 -m http.server 8765   # drag splat.ply into view_ply.html
+```
+
+**9. End of session** — robot SSH:
+
+```bash
+source /etc/clearpath/setup.bash && ros2 run nav2_map_server map_saver_cli -f ~/salar/maps/robohub --ros-args -p map_subscribe_transient_local:=true -r map:=/jackal1/map
+ros2 service call /jackal1/slam_toolbox/serialize_map slam_toolbox/srv/SerializePoseGraph "{filename: /home/administrator/salar/maps/robohub_graph}"
+```
+
+Ctrl+C SLAM + Nav2, close laptop windows. Backup (laptop):
+
+```bash
+ssh administrator@129.97.71.36 'tar czf - -C /home/administrator salar' > "/home/sol/Robohub Jackal/jackal/salar_robot_backup_$(date +%Y%m%d).tar.gz"
+```
+
+**Troubleshooting quickies:** robot dot wrong → restart SLAM (+Nav2, viewer).
+Jittery nav → check single Nav2: `ros2 node list | grep -c controller_server`
+(if 2: `pkill -f "controller_server|planner_server|bt_navigator|behavior_server|smoother_server|velocity_smoother|waypoint_follower|lifecycle_manager"` and relaunch).
+No sensors → `sudo systemctl restart clearpath-sensors.service`.
+Panic → Esc in map viewer, or physical Motion-Stop.
+
+---
+
 Robot: Clearpath Jackal J100 · `administrator@129.97.71.36` (hostname `jackal1`) · ROS 2 Humble, everything namespaced `/jackal1/...`
 
 Ground rules that everything below follows:
