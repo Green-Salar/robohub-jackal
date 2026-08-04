@@ -54,7 +54,8 @@ from rclpy.action import ActionClient
 from nav2_msgs.action import NavigateToPose
 from geometry_msgs.msg import Twist
 from action_msgs.srv import CancelGoal
-from nav2_msgs.msg import SpeedLimit
+from rcl_interfaces.srv import SetParameters
+from rcl_interfaces.msg import Parameter as ParamMsg, ParameterValue, ParameterType
 
 class MapStream(Node):
     def __init__(self):
@@ -83,8 +84,8 @@ class MapStream(Node):
         # goals this node never sent (e.g. after a viewer restart)
         self._cancel_cli = self.create_client(
             CancelGoal, "%(nav_action)s/_action/cancel_goal")
-        self._speed_pub = self.create_publisher(
-            SpeedLimit, "/jackal1/speed_limit", 10)
+        self._param_cli = self.create_client(
+            SetParameters, "/jackal1/controller_server/set_parameters")
         self.create_subscription(OccupancyGrid, "%(map_topic)s", self._on_map, qos)
         self.create_timer(1.0, self._tick)
         self.create_timer(0.02, self._estop_tick)  # 50 Hz zeros while latched
@@ -93,13 +94,23 @@ class MapStream(Node):
         if self._estop:
             self._cmd_pub.publish(Twist())
 
-    def set_speed_pct(self, pct):
-        m = SpeedLimit()
-        m.header.frame_id = "map"
-        m.header.stamp = self.get_clock().now().to_msg()
-        m.percentage = True
-        m.speed_limit = float(max(10.0, min(100.0, pct)))
-        self._speed_pub.publish(m)
+    def set_speed_limits(self, lin, ang):
+        lin = float(max(0.05, min(1.0, lin)))
+        ang = float(max(0.1, min(2.0, ang)))
+        if not self._param_cli.service_is_ready():
+            self._say("N no_controller")
+            return
+        req = SetParameters.Request()
+        for name, val in (("FollowPath.max_vel_x", lin),
+                          ("FollowPath.max_speed_xy", lin),
+                          ("FollowPath.max_vel_theta", ang)):
+            p = ParamMsg()
+            p.name = name
+            p.value = ParameterValue(
+                type=ParameterType.PARAMETER_DOUBLE, double_value=val)
+            req.parameters.append(p)
+        self._param_cli.call_async(req)
+        self._say("N limits %%.2f m/s %%.1f rad/s" %% (lin, ang))
 
     def set_estop(self, engaged):
         self._estop = engaged
@@ -204,10 +215,12 @@ def reader():
         elif line.startswith("S "):
             node.set_estop(line.split()[1] == "1")
         elif line.startswith("L "):
-            try:
-                node.set_speed_pct(float(line.split()[1]))
-            except ValueError:
-                pass
+            p = line.split()
+            if len(p) >= 3:
+                try:
+                    node.set_speed_limits(float(p[1]), float(p[2]))
+                except ValueError:
+                    pass
         elif line.startswith("G "):
             p = line.split()
             if len(p) >= 4:
@@ -262,8 +275,8 @@ class MapClient:
         self.estop = engaged
         self._send("S 1" if engaged else "S 0")
 
-    def set_speed_pct(self, pct: float):
-        self._send(f"L {pct:.0f}")
+    def set_speed_limits(self, lin: float, ang: float):
+        self._send(f"L {lin:.2f} {ang:.2f}")
 
     def _send(self, line: str):
         ch = self._channel
@@ -388,15 +401,19 @@ class MapWindow:
             fg="white", bg="#cc0000", activebackground="#990000",
             activeforeground="white", command=self._toggle_estop)
         self.estop_btn.pack(side=tk.RIGHT, fill=tk.Y, padx=4, pady=4, ipadx=16)
-        self.speed_var = tk.IntVar(value=50)
+        self.lin_var = tk.DoubleVar(value=0.35)
+        self.ang_var = tk.DoubleVar(value=0.7)
         self._sent_speed = None
         self._last_speed_send = 0.0
-        speed_box = tk.Frame(top)
-        speed_box.pack(side=tk.RIGHT, padx=8)
-        tk.Label(speed_box, text="speed %").pack()
-        tk.Scale(speed_box, from_=10, to=100, orient=tk.HORIZONTAL,
-                 variable=self.speed_var, length=140,
-                 showvalue=True).pack()
+        for label, var, lo, hi, res in (
+                ("Linear m/s", self.lin_var, 0.05, 1.0, 0.05),
+                ("Angular rad/s", self.ang_var, 0.1, 2.0, 0.1)):
+            box = tk.Frame(top)
+            box.pack(side=tk.RIGHT, padx=6)
+            tk.Label(box, text=label).pack()
+            tk.Scale(box, from_=lo, to=hi, resolution=res,
+                     orient=tk.HORIZONTAL, variable=var, length=130,
+                     showvalue=True).pack()
         self.status_var = tk.StringVar(value="starting…")
         tk.Label(top, textvariable=self.status_var, anchor="w",
                  justify="left").pack(side=tk.LEFT, fill=tk.X, expand=True)
@@ -465,14 +482,14 @@ class MapWindow:
         return float(self.zoom) if self.zoom > 0 else 1.0 / -self.zoom
 
     def _tick(self):
-        # push speed limit on change, and re-send every 5 s so it survives
-        # a Nav2 restart (which resets the limit to 100%)
+        # push speed limits on change, and re-send every 5 s so they survive
+        # a Nav2 restart (which reloads the yaml values)
         now = time.time()
-        pct = self.speed_var.get()
-        if pct != self._sent_speed or now - self._last_speed_send > 5.0:
-            self._sent_speed = pct
+        speeds = (self.lin_var.get(), self.ang_var.get())
+        if speeds != self._sent_speed or now - self._last_speed_send > 5.0:
+            self._sent_speed = speeds
             self._last_speed_send = now
-            self.cli.set_speed_pct(pct)
+            self.cli.set_speed_limits(*speeds)
         m, pose = self.cli.snapshot()
         if m:
             w, h, ox, oy, res, gray = m
