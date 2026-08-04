@@ -64,7 +64,7 @@ def kill_stale_remote(client: paramiko.SSHClient) -> None:
     """
     try:
         _, out, _ = client.exec_command(
-            "pkill -f 'JACKAL_[G]UI'; pkill -f 'python3 -u -$'; true", timeout=10
+            "pkill -f 'JACKAL_[G]UI'; true", timeout=10
         )
         out.channel.recv_exit_status()
     except Exception:
@@ -156,6 +156,7 @@ class Teleop(Node):
         self._lx = 0.0
         self._az = 0.0
         self._soft_estop = False
+        self._active_until = 0.0  # publish only while driving (+ short tail)
         self._lock = threading.Lock()
         self.create_timer(0.05, self._tick)  # 20 Hz cmd_vel
         self.create_timer(1.0, self._report_match)
@@ -181,6 +182,14 @@ class Teleop(Node):
         with self._lock:
             lx, az = self._lx, self._az
             soft = self._soft_estop
+        now = time.monotonic()
+        if soft or lx != 0.0 or az != 0.0:
+            self._active_until = now + 0.5
+        # Idle → publish NOTHING, so Nav2 (same topic) isn't chopped up by
+        # a 20 Hz zero stream. The 0.5 s tail of zeros after key release
+        # still stops the robot; soft e-stop streams zeros continuously.
+        if now > self._active_until:
+            return
         msg = Twist()
         msg.linear.x = 0.0 if soft else lx
         msg.angular.z = 0.0 if soft else az
