@@ -6,3 +6,4 @@ __pycache__/
 .cache/
 # full duplicate of ~/habitat-sim-main — not tracked here
 habitat-sim-Robuhub/
+*.tar.gz
